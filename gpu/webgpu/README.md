@@ -44,6 +44,7 @@ Options:
 | `preset` | `"fast"`, `"balanced"` (default), or `"quality"` use 5×5, 8×8, or 12×12 windows. |
 | `ratio` | Geometric stride divisor (default `Math.SQRT2`, minimum `1.01`). |
 | `seed`, `init` | Seed for a repeatable browser-side shuffle (default `0`), or explicit distinct initial indices into the row-major usable cells, one per point. |
+| `maxStride` | Optional positive integer for warm starts with `init`. Skip coarse stages whose x or y stride exceeds this limit. `1` runs only the final stage. |
 | `finalRounds` | Limit stride-one rounds; `0` runs only the coarse stages. When omitted, the final stage runs until it stops moving points. |
 | `tolerance` | Ignore gains below this fraction of the sum of absolute move contributions (default `1e-6`). |
 | `device` | Optional WebGPU device to reuse between calls. Without one, the backend creates and destroys its own device. |
@@ -53,6 +54,30 @@ Options:
 masked positions). The result also includes `cost` (total squared displacement
 in grid units), `width`, `height`, `rounds` (stride-one rounds executed), and
 `converged` (a complete stride-one round made no accepted moves).
+
+## Interactive updates
+
+Reuse the device and the previous `cell` array when points move slightly. This
+keeps the compiled pipeline and skips long-range searches. The following limits
+the work to strides 4, 2 and 1 on large square grids, with up to three final
+rounds. Use the full schedule after large changes to the embedding. Keep the
+point order and grid fixed when reusing a layout.
+
+```js
+const next = await assign(updatedPoints, {
+    device, preset: "fast", init: previous.cell,
+    maxStride: 4, ratio: 2, finalRounds: 3,
+});
+```
+
+The solver specializes the workgroup size per preset. Rows already occupying
+a cheapest cell start matched in the parallel solver. On software WebGPU
+adapters, `fast` solves independent windows per invocation to avoid the cost
+of emulating workgroup barriers. In the final rounds the shader tracks which of
+the four tilings has solved each cell since it last changed, so it can skip
+unchanged windows. This adds four bytes of GPU storage per lattice position.
+For timing, measure the awaited `assign` call on the same adapter and dataset;
+report the first call separately because it includes shader compilation.
 
 The shader uses 32-bit floats. Local ties and rounding can lead to different
 assignments from the Python, CUDA, and Metal implementations. Each window solves

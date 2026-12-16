@@ -119,7 +119,7 @@ function strideSequence(length, window, ratio) {
     return strides;
 }
 
-function buildPhases(width, height, pitch, window, ratio, tolerance, alignment, storageLimit) {
+function buildPhases(width, height, pitch, window, ratio, maxStride, tolerance, alignment, storageLimit) {
     const phases = [];
     const axes = [];
     const axisRanges = new Map();
@@ -129,7 +129,8 @@ function buildPhases(width, height, pitch, window, ratio, tolerance, alignment, 
         const offset = axes.length / 2;
         for (let residue = 0; residue < Math.min(stride, length); residue++) {
             const slots = Math.ceil((length - residue) / stride);
-            for (let start = -shift; start < slots; start += window) {
+            // The first full tile starts at +shift, even for odd window sizes.
+            for (let start = shift ? shift - window : 0; start < slots; start += window) {
                 const first = Math.max(0, start);
                 const end = Math.min(slots, start + window);
                 if (end <= first) continue;
@@ -149,6 +150,7 @@ function buildPhases(width, height, pitch, window, ratio, tolerance, alignment, 
     for (let i = 0; i < Math.max(xs.length, ys.length); i++) {
         const sx = xs[i] ?? 1;
         const sy = ys[i] ?? 1;
+        if (Math.max(sx, sy) > maxStride) continue;
         const last = stages.at(-1);
         if ((sx !== 1 || sy !== 1) && (!last || last[0] !== sx || last[1] !== sy)) stages.push([sx, sy]);
     }
@@ -166,11 +168,13 @@ function buildPhases(width, height, pitch, window, ratio, tolerance, alignment, 
     phases.forEach(({ integers }, i) => {
         new Uint32Array(parameters, i * step, 7).set(integers);
         new Float32Array(parameters, i * step + 28, 3).set([tolerance, ...pitch]);
+        // Four bits record which stride-one tilings have seen each cell since it last moved.
+        if (i >= phases.length - 4) new Uint32Array(parameters, i * step + 40, 1)[0] = 1 << (i % 4);
     });
     return { phases, axes: Uint32Array.from(axes), parameters, step };
 }
 
-async function getPipeline(device) {
+async function getPipeline(device, window) {
     if (!pipelines.has(device)) {
         const compiled = (async () => {
             const response = await fetch(shaderUrl);
@@ -181,7 +185,7 @@ async function getPipeline(device) {
             if (errors.length) {
                 throw new Error(errors.map(error => `WGSL ${error.lineNum}:${error.linePos}: ${error.message}`).join("\n"));
             }
-            const bindings = ["read-only-storage", "storage", "read-only-storage", "storage", "uniform"];
+            const bindings = ["read-only-storage", "storage", "read-only-storage", "storage", "uniform", "storage"];
             const layout = device.createBindGroupLayout({
                 entries: bindings.map((type, binding) => ({
                     binding,
@@ -189,16 +193,23 @@ async function getPipeline(device) {
                     buffer: binding === 4 ? { type, hasDynamicOffset: true, minBindingSize: phaseBytes } : { type },
                 })),
             });
-            const pipeline = await device.createComputePipelineAsync({
-                layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-                compute: { module, entryPoint: "solveWindow" },
-            });
-            return { layout, pipeline };
+            return { layout, module, variants: new Map() };
         })();
         pipelines.set(device, compiled);
         compiled.catch(() => pipelines.delete(device));
     }
-    return pipelines.get(device);
+    const { layout, module, variants } = await pipelines.get(device);
+    const serial = window === presets.fast && device.adapterInfo?.isFallbackAdapter;
+    const lanes = Math.ceil(window * window / 32) * 32;
+    if (!variants.has(window)) {
+        const pipeline = device.createComputePipelineAsync({
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            compute: { module, entryPoint: serial ? "solveSmall" : "solveWindow", constants: { lanes } },
+        });
+        variants.set(window, pipeline);
+        pipeline.catch(() => variants.delete(window));
+    }
+    return { layout, pipeline: await variants.get(window), windowsPerGroup: serial ? lanes : 1 };
 }
 
 /**
@@ -206,13 +217,14 @@ async function getPipeline(device) {
  */
 export async function assign(xy, {
     width, height, mask, pitch = [1, 1], normalize = "bbox", seed = 0, init,
-    preset = "balanced", ratio = Math.SQRT2, finalRounds, tolerance = 1e-6, device,
+    preset = "balanced", ratio = Math.SQRT2, maxStride, finalRounds, tolerance = 1e-6, device,
 } = {}) {
     if (!Object.hasOwn(presets, preset) || !Number.isFinite(ratio) || ratio < 1.01 ||
         !Number.isInteger(seed) || seed < 0 || seed > 0xffff_ffff ||
+        (maxStride !== undefined && (!Number.isSafeInteger(maxStride) || maxStride < 1 || init === undefined)) ||
         (finalRounds !== undefined && (!Number.isSafeInteger(finalRounds) || finalRounds < 0)) ||
         !Number.isFinite(tolerance) || tolerance < 0 || tolerance >= 1) {
-        throw new RangeError("Invalid preset, stride ratio, seed, final round limit or tolerance");
+        throw new RangeError("Invalid assignment options (maxStride requires an explicit init)");
     }
     const window = presets[preset];
     const ownsDevice = device === undefined;
@@ -226,10 +238,10 @@ export async function assign(xy, {
         const storageLimit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
         const grid = prepare(xy, { width, height, mask, pitch, normalize, seed, init, storageLimit });
         const { points, occupancy } = grid;
-        const { layout, pipeline } = await getPipeline(device);
+        const { layout, pipeline, windowsPerGroup } = await getPipeline(device, window);
         const { phases, axes, parameters, step } = buildPhases(
-            grid.width, grid.height, pitch, window, ratio, tolerance, device.limits.minUniformBufferOffsetAlignment,
-            storageLimit,
+            grid.width, grid.height, pitch, window, ratio, maxStride ?? Infinity, tolerance,
+            device.limits.minUniformBufferOffsetAlignment, storageLimit,
         );
         if (parameters.byteLength > device.limits.maxBufferSize) {
             throw new RangeError("The grid exceeds this WebGPU device's buffer limits");
@@ -246,25 +258,28 @@ export async function assign(xy, {
         const axisBuffer = buffer(axes.byteLength, storage, axes);
         const changed = buffer(4, storage | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
         const uniforms = buffer(parameters.byteLength, GPUBufferUsage.UNIFORM, parameters);
+        const seen = buffer(occupancy.byteLength, storage);
         const flag = buffer(4, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
         const output = buffer(occupancy.byteLength, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
         const bindGroup = device.createBindGroup({
             layout,
-            entries: [pointBuffer, cells, axisBuffer, changed, uniforms].map((buffer, binding) => ({
+            entries: [pointBuffer, cells, axisBuffer, changed, uniforms, seen].map((buffer, binding) => ({
                 binding, resource: binding === 4 ? { buffer, size: phaseBytes } : { buffer },
             })),
         });
         const limit = device.limits.maxComputeWorkgroupsPerDimension;
         function dispatch(encoder, start, end) {
+            if (start === end) return;
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pipeline);
             for (let i = start; i < end; i++) {
-                const groups = phases[i].windows;
+                const groups = Math.ceil(phases[i].windows / windowsPerGroup);
                 if (groups > limit ** 2) throw new RangeError("The grid exceeds this WebGPU device's dispatch limits");
-                const pass = encoder.beginComputePass();
-                pass.setPipeline(pipeline);
                 pass.setBindGroup(0, bindGroup, [i * step]);
-                pass.dispatchWorkgroups(Math.min(groups, limit), Math.ceil(groups / limit));
-                pass.end();
+                const rows = Math.ceil(groups / limit);
+                pass.dispatchWorkgroups(Math.ceil(groups / rows), rows);
             }
+            pass.end();
         }
 
         const fine = phases.length - 4;

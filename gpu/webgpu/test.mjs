@@ -53,9 +53,7 @@ const tests = async (device) => {
         for (const [i, preset] of ["fast", "balanced", "quality"].entries()) {
             const actual = await assign(points, { device, width, height, mask, init, preset, normalize: "none" });
             check(actual, points, mask);
-            // Different optimal ties in an intermediate window can lead to different local optima.
-            const tolerance = preset === "fast" ? costs[i] * 0.02 : 0.002;
-            assert(actual.converged && Math.abs(actual.cost - costs[i]) < tolerance,
+            assert(actual.converged && Math.abs(actual.cost - costs[i]) < 0.002,
                 `${width}×${height} ${preset} cost ${actual.cost}, expected ${costs[i]}`);
         }
     }
@@ -88,6 +86,21 @@ const tests = async (device) => {
     assert(first.cost < start.cost && first.converged && !start.converged, "Fine rounds did not improve the coarse layout");
     assert(first.cell.every((cell, i) => cell === again.cell[i]), "Identical seeded calls are not deterministic");
     lines.push("PASS deterministic seeded results with a shared device and a bounded final stage");
+
+    // A fresh dispatch has no dirty-window history. It must agree that the
+    // previous result has no more improvements in any of the four tilings.
+    const settled = await assign(points, { ...options, init: first.cell, maxStride: 1 });
+    assert(settled.converged && settled.rounds === 1 && settled.cost === first.cost,
+        "Skipping clean windows missed an improvement");
+    const displaced = first.cell.slice();
+    [displaced[0], displaced[1]] = [displaced[1], displaced[0]];
+    const untouched = await assign(points, { ...options, init: displaced, maxStride: 1, finalRounds: 0 });
+    assert(untouched.cell.every((cell, i) => cell === displaced[i]), "Stride cap did not skip all coarse stages");
+    const refined = await assign(points, { ...options, preset: "fast", init: displaced, maxStride: 4, ratio: 2 });
+    assert(refined.cost < untouched.cost && refined.converged, "Warm start did not improve a displaced layout");
+    const ties = await assign(new Float32Array(50), { device, preset: "fast", seed: 2 });
+    assert(ties.rounds === 1 && ties.converged && ties.cost === 100, "Coincident points triggered spurious moves");
+    lines.push("PASS warm starts, stride caps, convergence recheck and coincident points");
 };
 
 try {
