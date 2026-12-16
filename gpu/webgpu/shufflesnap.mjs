@@ -217,8 +217,9 @@ async function getPipeline(device, window) {
  */
 export async function assign(xy, {
     width, height, mask, pitch = [1, 1], normalize = "bbox", seed = 0, init,
-    preset = "balanced", ratio = Math.SQRT2, maxStride, finalRounds, tolerance = 1e-6, device,
+    preset = "balanced", ratio = Math.SQRT2, maxStride, finalRounds, tolerance = 1e-6, device, onStage,
 } = {}) {
+    if (onStage !== undefined && typeof onStage !== "function") throw new TypeError("Expected an onStage function");
     if (!Object.hasOwn(presets, preset) || !Number.isFinite(ratio) || ratio < 1.01 ||
         !Number.isInteger(seed) || seed < 0 || seed > 0xffff_ffff ||
         (maxStride !== undefined && (!Number.isSafeInteger(maxStride) || maxStride < 1 || init === undefined)) ||
@@ -283,29 +284,54 @@ export async function assign(xy, {
         }
 
         const fine = phases.length - 4;
+        const count = points.length / 2;
         let encoder = device.createCommandEncoder();
-        dispatch(encoder, 0, fine);
         let rounds = 0;
         let converged = false;
+        function snapshot(stride) {
+            const xy = new Int32Array(points.length);
+            for (let i = 0; i < occupancy.length; i++) {
+                const point = occupancy[i];
+                if (point < 0) continue;
+                xy[2 * point] = i % grid.width;
+                xy[2 * point + 1] = Math.floor(i / grid.width);
+            }
+            onStage({ xy, stride, round: rounds });
+        }
+        async function readCells() {
+            encoder.copyBufferToBuffer(cells, 0, output, 0, occupancy.byteLength);
+            device.queue.submit([encoder.finish()]);
+            await output.mapAsync(GPUMapMode.READ);
+            occupancy.set(new Int32Array(output.getMappedRange()));
+            output.unmap();
+        }
+        if (onStage) {
+            snapshot(null);
+            for (let start = 0; start < fine; start += 4) {
+                dispatch(encoder, start, start + 4);
+                await readCells();
+                snapshot(phases[start].integers.slice(4, 6));
+                encoder = device.createCommandEncoder();
+            }
+        } else {
+            dispatch(encoder, 0, fine);
+        }
         while (finalRounds === undefined || rounds < finalRounds) {
             encoder.clearBuffer(changed);
             dispatch(encoder, fine, phases.length);
             encoder.copyBufferToBuffer(changed, 0, flag, 0, 4);
-            device.queue.submit([encoder.finish()]);
+            if (onStage) await readCells();
+            else device.queue.submit([encoder.finish()]);
             await flag.mapAsync(GPUMapMode.READ);
             converged = new Uint32Array(flag.getMappedRange())[0] === 0;
             flag.unmap();
             rounds++;
+            if (onStage) snapshot([1, 1]);
             encoder = device.createCommandEncoder();
             if (converged) break;
         }
-        encoder.copyBufferToBuffer(cells, 0, output, 0, occupancy.byteLength);
-        device.queue.submit([encoder.finish()]);
-        await output.mapAsync(GPUMapMode.READ);
-        occupancy.set(new Int32Array(output.getMappedRange()));
-        output.unmap();
+        if (!onStage) await readCells();
 
-        const count = points.length / 2;
         const cell = new Int32Array(count).fill(-1);
         const coordinates = new Int32Array(points.length);
         let cost = 0;

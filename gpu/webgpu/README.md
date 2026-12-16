@@ -16,7 +16,9 @@ python3 -m http.server 4181 --bind 127.0.0.1 --directory gpu/webgpu
 ```
 
 Visit <http://localhost:4181/> in a browser with WebGPU. The example shows the
-input and snapped grid side by side. You can also load a JSON array of `[x, y]`
+input and snapped grid side by side. For up to 50,000 points you can pause
+and replay the actual solver stages, interpolated between passes. Automatic
+playback respects reduced motion. You can also load a JSON array of `[x, y]`
 pairs; the file stays in the browser. [Browser tests](http://localhost:4181/test.html)
 compare the solver against the SciPy reference on masked rectangular fixtures,
 check one-to-one assignments, and exercise seeded runs sharing one device.
@@ -48,6 +50,7 @@ Options:
 | `finalRounds` | Limit stride-one rounds; `0` runs only the coarse stages. When omitted, the final stage runs until it stops moving points. |
 | `tolerance` | Ignore gains below this fraction of the sum of absolute move contributions (default `1e-6`). |
 | `device` | Optional WebGPU device to reuse between calls. Without one, the backend creates and destroys its own device. |
+| `onStage` | Optional synchronous callback receiving `{xy, stride, round}` at the initial shuffle (`stride: null`), after each coarse stride pair, and after each fine round (`round` starts at 1). Each `xy` is a separate interleaved snapshot. This enables animation at the cost of extra GPU readbacks; omit it for benchmarks and large datasets. |
 
 `xy` is an interleaved `Int32Array` of `(column, row)` coordinates in input order.
 `cell` is an `Int32Array` of indices into the row-major usable cells (excluding

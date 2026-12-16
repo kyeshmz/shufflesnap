@@ -3,10 +3,50 @@ import { assign } from "./shufflesnap.mjs";
 const status = document.querySelector("#status");
 const file = document.querySelector("#file");
 const run = document.querySelector("#run");
+const play = document.querySelector("#play");
 const preset = document.querySelector("#preset");
 const input = document.querySelector("#input");
 const output = document.querySelector("#output");
 let device;
+let animation;
+
+function playback(frames, grid, colors) {
+    if (frames.length < 2) return;
+    const xy = new Float32Array(grid.xy.length);
+    const duration = Math.min(9000, 600 * (frames.length - 1));
+    let elapsed = duration;
+    play.disabled = false;
+    play.onclick = () => {
+        if (animation) {
+            cancelAnimationFrame(animation);
+            animation = null;
+            play.textContent = "Resume";
+            return;
+        }
+        play.textContent = "Pause";
+        if (elapsed >= duration) elapsed = 0;
+        const start = performance.now() - elapsed;
+        function tick(now) {
+            elapsed = Math.max(0, now - start);
+            if (elapsed >= duration) {
+                draw(output, grid.xy, colors, grid);
+                play.textContent = "Replay sort";
+                animation = null;
+                return;
+            }
+            const stage = elapsed / duration * (frames.length - 1);
+            const index = Math.floor(stage);
+            const t = stage - index;
+            const progress = t * t * (3 - 2 * t);
+            const a = frames[index], b = frames[index + 1];
+            for (let i = 0; i < xy.length; i++) xy[i] = a[i] + progress * (b[i] - a[i]);
+            draw(output, xy, colors, grid);
+            animation = requestAnimationFrame(tick);
+        }
+        animation = requestAnimationFrame(tick);
+    };
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) play.click();
+}
 
 function example() {
     return Array.from({ length: 12000 }, (_, i) => {
@@ -48,6 +88,11 @@ function draw(canvas, points, colors, grid) {
 
 const sample = example();
 async function solve() {
+    cancelAnimationFrame(animation);
+    animation = null;
+    play.disabled = true;
+    play.textContent = "Play sort";
+    play.onclick = null;
     run.disabled = true;
     status.textContent = "Preparing points…";
     try {
@@ -71,9 +116,12 @@ async function solve() {
         }
         status.textContent = `Assigning ${points.length.toLocaleString()} points…`;
         const start = performance.now();
-        const grid = await assign(Float64Array.from(points.flat()), { device, preset: preset.value });
+        const frames = [];
+        const onStage = points.length <= 50000 ? ({ xy }) => frames.push(xy) : undefined;
+        const grid = await assign(Float64Array.from(points.flat()), { device, preset: preset.value, onStage });
         const milliseconds = Math.round(performance.now() - start);
         draw(output, grid.xy, colors, grid);
+        playback(frames, grid, colors);
         status.textContent = `${points.length.toLocaleString()} points · ${grid.width} × ${grid.height} grid · ${milliseconds.toLocaleString()} ms`;
     } catch (error) {
         status.textContent = error.message;

@@ -101,6 +101,14 @@ const tests = async (device) => {
     const ties = await assign(new Float32Array(50), { device, preset: "fast", seed: 2 });
     assert(ties.rounds === 1 && ties.converged && ties.cost === 100, "Coincident points triggered spurious moves");
     lines.push("PASS warm starts, stride caps, convergence recheck and coincident points");
+
+    const frames = [];
+    const movie = await assign(points, { ...options, onStage: frame => frames.push(frame) });
+    assert(frames[0].stride === null && frames.some(f => f.stride?.[0] > 1), "Missing shuffle or coarse stage");
+    assert(frames.at(-1).round === movie.rounds && frames.at(-1).xy.every((v, i) => v === first.xy[i]),
+        "Playback does not end at the normal solver result");
+    assert(frames[0].xy.some((v, i) => v !== movie.xy[i]), "Playback overwrote the shuffled frame");
+    lines.push("PASS animation snapshots preserve normal solver results");
 };
 
 try {
