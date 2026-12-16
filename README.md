@@ -115,6 +115,8 @@ each), `balanced` is within 0.002% of the optimum. Where ShuffleSnap is weakest:
 
 ## On a GPU
 
+For JavaScript in a browser, see the [WebGPU backend](gpu/webgpu/README.md).
+
 ```bash
 pip install "shufflesnap[gpu]"
 ```
